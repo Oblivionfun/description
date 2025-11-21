@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+"""
+使用 Qwen2.5-VL-7B-Instruct 生成完整 split（mini_train / mini_val）的图片描述
+输出格式: { "scene_token|CAM|timestamp": {environment, objects, image_description, time, weather}, ... }
+"""
+
+import os, io, json, base64, tempfile, zipfile
+from typing import Dict, Any, List, Optional
+from tqdm import tqdm
+import torch
+from PIL import Image
+
+from nuscenes.nuscenes import NuScenes
+from transformers import AutoProcessor
+from transformers import Qwen2_5_VLForConditionalGeneration as QwenVL
+from qwen_vl_utils import process_vision_info
+
+# ========== 配置区域 ==========
+NUSCENES_ROOT = "/root/autodl-fs/nuscenes_tage"
+VERSION       = "v1.0-mini"
+MODEL_PATH    = "/root/autodl-fs/models/qwen2_5-vl-7b-instruct"
+
+# 选择要生成的 split: "mini_train" 或 "mini_val" 或 "both"
+GENERATE_SPLIT = "both"  # "mini_train", "mini_val", 或 "both"
+
+OUTPUT_DIR    = "../02_caption_template/generated_captions"
+CAMERAS       = ["CAM_FRONT", "CAM_LEFT"]
+KEYFRAME_ONLY = True
+
+# 限制每个场景的帧数（用于测试），None 表示全部生成
+LIMIT_FRAMES_PER_SCENE = None  # 改为 None 生成全部，或设置如 10 用于测试
+
+# 文件路径
+SPLIT_JSON_PATH  = os.path.join(NUSCENES_ROOT, VERSION, "split.json")
+SAMPLES_ZIP_PATH = os.path.join(NUSCENES_ROOT, "samples.zip")
+# ============================
+
+TIME_SET = {"day", "night", "unknown"}
+WEATHER_SET = {"clear", "rainy", "foggy", "overcast", "snowy", "unknown"}
+
+WEATHER_SYNONYM = {
+    "sunny":"clear","bright":"clear","clear sky":"clear",
+    "cloudy":"overcast","overcast":"overcast",
+    "drizzle":"rainy","rain":"rainy","rainy":"rainy","wet":"rainy",
+    "snow":"snowy","snowy":"snowy",
+    "fog":"foggy","mist":"foggy","haze":"foggy","smog":"foggy"
+}
+
+TIME_SYNONYM = {
+    "daytime":"day","day":"day",
+    "nighttime":"night","night":"night",
+    "dawn":"day","dusk":"day","evening":"night","morning":"day"
+}
+
+PROMPT_JSON = (
+    'You are labeling an autonomous-driving image from a mining area.\n'
+    'Return ONLY a valid JSON object with exactly five keys:\n'
+    '- "environment": short sentence about weather/lighting and general scene context.\n'
+    '- "objects": short sentence listing prominent vehicles (mining trucks, excavators, cars) and static elements.\n'
+    '- "image_description": one concise English sentence summarizing what the ego vehicle sees/does.\n'
+    '- "time": one of ["day","night","unknown"].\n'
+    '- "weather": one of ["clear","rainy","foggy","overcast","snowy","unknown"].\n'
+    'English only. No code fences. No extra words.'
+)
+
+
+def try_flash_attn() -> bool:
+    try:
+        import flash_attn  # noqa:F401
+        return True
+    except Exception:
+        return False
+
+
+def load_model_and_processor():
+    """加载 Qwen 模型和处理器"""
+    kwargs = dict(
+        device_map="auto",
+        dtype=torch.float16,
+        attn_implementation="flash_attention_2" if try_flash_attn() else "eager",
+        local_files_only=True
+    )
+    print(f"[INFO] Loading model from: {MODEL_PATH}")
+    model = QwenVL.from_pretrained(MODEL_PATH, **kwargs)
+
+    # 视觉 token 预算
+    min_pixels = 256 * 28 * 28
+    max_pixels = 1024 * 28 * 28
+    processor = AutoProcessor.from_pretrained(
+        MODEL_PATH,
+        local_files_only=True,
+        trust_remote_code=True,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels
+    )
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[INFO] Using device: {device}")
+    return processor, model, device
+
+
+def parse_json_str(s: str) -> Dict[str, Any] | None:
+    """解析 JSON 字符串"""
+    s = s.strip()
+    if s.startswith("```"):
+        s = s.strip("`")
+    if "{" in s and "}" in s:
+        s = s[s.find("{"): s.rfind("}")+1]
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def normalize_time_weather(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """标准化时间和天气字段"""
+    t = str(obj.get("time","unknown")).strip().lower()
+    w = str(obj.get("weather","unknown")).strip().lower()
+    t = TIME_SYNONYM.get(t, t)
+    w = WEATHER_SYNONYM.get(w, w)
+    if t not in TIME_SET:
+        t = "unknown"
+    if w not in WEATHER_SET:
+        w = "unknown"
+    obj["time"] = t
+    obj["weather"] = w
+    return obj
+
+
+def file_or_zip_uri(nusc: NuScenes, sd_filename: str, zip_file: Optional[zipfile.ZipFile]) -> str:
+    """获取图片 URI（文件路径或 base64）"""
+    abs_path = os.path.join(nusc.dataroot, sd_filename)
+    if os.path.exists(abs_path):
+        return "file://" + os.path.abspath(abs_path)
+
+    if zip_file is not None:
+        try:
+            data = zip_file.read(sd_filename)
+            mime = "image/png" if sd_filename.lower().endswith(".png") else "image/jpeg"
+            encoded = base64.b64encode(data).decode("utf-8")
+            return f"data:{mime};base64,{encoded}"
+        except KeyError:
+            pass
+
+    raise FileNotFoundError(f"Image not found on disk or zip: {sd_filename}")
+
+
+@torch.inference_mode()
+def infer_one(img_uri: str, processor, model, device, max_new_tokens=200) -> Dict[str, Any]:
+    """对单张图片进行推理"""
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type":"image", "image": img_uri},
+            {"type":"text",  "text": PROMPT_JSON},
+        ],
+    }]
+
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    image_inputs, video_inputs = process_vision_info(messages)
+
+    inputs = processor(
+        text=[text],
+        images=image_inputs,
+        videos=video_inputs,
+        padding=True,
+        return_tensors="pt",
+    ).to(device)
+
+    out = model.generate(
+        **inputs,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        temperature=None,
+        eos_token_id=getattr(processor.tokenizer, "eos_token_id", None)
+    )
+
+    gen = out[0][inputs["input_ids"].shape[1]:]
+    raw = processor.decode(gen, skip_special_tokens=True).strip()
+
+    obj = parse_json_str(raw) or {}
+    obj.setdefault("environment", "A road scene in mining area.")
+    obj.setdefault("objects", "Mining vehicles present.")
+    obj.setdefault("image_description", "A driving scene in the mining area.")
+    obj.setdefault("time", "unknown")
+    obj.setdefault("weather", "unknown")
+
+    return normalize_time_weather(obj)
+
+
+def load_split_map(nusc: NuScenes) -> Dict[str, List[str]]:
+    """加载 split.json 或使用默认 split"""
+    if os.path.isfile(SPLIT_JSON_PATH):
+        print(f"[INFO] Using custom split.json: {SPLIT_JSON_PATH}")
+        with open(SPLIT_JSON_PATH, "r", encoding="utf-8") as f:
+            m = json.load(f)
+        return {
+            "mini_train": m.get("mini_train", []),
+            "mini_val": m.get("mini_val", [])
+        }
+
+    print("[WARN] No split.json found, using all scenes as mini_train")
+    return {
+        "mini_train": [s["name"] for s in nusc.scene],
+        "mini_val": []
+    }
+
+
+class StreamingJsonWriter:
+    """流式写入 JSON 文件"""
+    def __init__(self, final_path: str):
+        self.final_path = final_path
+        self.tmp = tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp", encoding="utf-8")
+        self.first = True
+        self.tmp.write("{\n")
+
+    def write(self, key: str, value: Dict[str, Any]):
+        if not self.first:
+            self.tmp.write(",\n")
+        self.first = False
+        self.tmp.write(json.dumps(key, ensure_ascii=False))
+        self.tmp.write(": ")
+        self.tmp.write(json.dumps(value, ensure_ascii=False))
+
+    def close(self):
+        self.tmp.write("\n}\n")
+        self.tmp.close()
+        os.replace(self.tmp.name, self.final_path)
+
+
+def process_split(
+    nusc: NuScenes,
+    split_name: str,
+    scene_names: List[str],
+    out_path: str,
+    channels: List[str],
+    zip_file: Optional[zipfile.ZipFile],
+    processor,
+    model,
+    device
+):
+    """处理一个完整的 split"""
+    print(f"\n{'='*60}")
+    print(f"Processing split: {split_name}")
+    print(f"Scene count: {len(scene_names)}")
+    print(f"Output file: {out_path}")
+    print(f"{'='*60}\n")
+
+    # 获取实际的场景对象
+    scene_name_to_record = {s["name"]: s for s in nusc.scene}
+    scenes = [scene_name_to_record[name] for name in scene_names if name in scene_name_to_record]
+
+    if not scenes:
+        print(f"[ERROR] No scenes found for split '{split_name}'")
+        return
+
+    writer = StreamingJsonWriter(out_path)
+    total_frames = 0
+    total_errors = 0
+
+    try:
+        for scene_idx, scene in enumerate(scenes, 1):
+            scene_token = scene["token"]
+            scene_name = scene["name"]
+            print(f"\n[{scene_idx}/{len(scenes)}] Processing scene: {scene_name}")
+
+            frames_in_scene = 0
+            sample_token = scene["first_sample_token"]
+
+            pbar = tqdm(desc=f"  {scene_name}", unit=" samples")
+
+            while sample_token:
+                sample = nusc.get("sample", sample_token)
+
+                for cam in channels:
+                    sd_token = sample["data"].get(cam)
+                    if not sd_token:
+                        continue
+
+                    sd = nusc.get("sample_data", sd_token)
+                    if KEYFRAME_ONLY and not sd["is_key_frame"]:
+                        continue
+
+                    try:
+                        img_uri = file_or_zip_uri(nusc, sd["filename"], zip_file)
+                        obj = infer_one(img_uri, processor, model, device)
+                    except Exception as e:
+                        print(f"\n[ERROR] {sd['filename']}: {e}")
+                        obj = {
+                            "environment": "Error processing image",
+                            "objects": f"Error: {str(e)[:50]}",
+                            "image_description": "Error during inference",
+                            "time": "unknown",
+                            "weather": "unknown"
+                        }
+                        total_errors += 1
+
+                    key = f"{scene_token}|{cam}|{sd['timestamp']}"
+                    writer.write(key, obj)
+                    total_frames += 1
+
+                frames_in_scene += 1
+                pbar.update(1)
+
+                # 限制测试
+                if LIMIT_FRAMES_PER_SCENE and frames_in_scene >= LIMIT_FRAMES_PER_SCENE:
+                    break
+
+                sample_token = sample["next"]
+
+            pbar.close()
+
+    finally:
+        writer.close()
+
+    print(f"\n[DONE] {split_name}")
+    print(f"  Total frames: {total_frames}")
+    print(f"  Errors: {total_errors}")
+    print(f"  Saved to: {out_path}")
+
+
+if __name__ == "__main__":
+    print("="*60)
+    print("Qwen2.5-VL Caption Generation for nuScenes")
+    print("="*60)
+
+    # 检查配置
+    if LIMIT_FRAMES_PER_SCENE:
+        print(f"\n[WARN] LIMIT_FRAMES_PER_SCENE = {LIMIT_FRAMES_PER_SCENE} (测试模式)")
+        print("[WARN] 设置为 None 以生成完整数据集")
+
+    # 初始化
+    print("\n[INFO] Initializing nuScenes...")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    nusc = NuScenes(version=VERSION, dataroot=NUSCENES_ROOT, verbose=False)
+
+    # 打开 ZIP
+    zip_f = None
+    if os.path.isfile(SAMPLES_ZIP_PATH):
+        try:
+            zip_f = zipfile.ZipFile(SAMPLES_ZIP_PATH, "r")
+            print(f"[INFO] Using ZIP for images: {SAMPLES_ZIP_PATH}")
+        except Exception as e:
+            print(f"[WARN] Failed to open ZIP ({e}), using filesystem")
+
+    # 加载模型
+    PROCESSOR, MODEL, DEVICE = load_model_and_processor()
+
+    # 加载 split
+    split_map = load_split_map(nusc)
+
+    # 处理 split
+    splits_to_process = []
+    if GENERATE_SPLIT == "both":
+        splits_to_process = [("mini_train", split_map["mini_train"]), ("mini_val", split_map["mini_val"])]
+    elif GENERATE_SPLIT == "mini_train":
+        splits_to_process = [("mini_train", split_map["mini_train"])]
+    elif GENERATE_SPLIT == "mini_val":
+        splits_to_process = [("mini_val", split_map["mini_val"])]
+    else:
+        raise ValueError(f"Invalid GENERATE_SPLIT: {GENERATE_SPLIT}")
+
+    for split_name, scene_names in splits_to_process:
+        if not scene_names:
+            print(f"\n[WARN] Skipping empty split: {split_name}")
+            continue
+
+        out_path = os.path.join(OUTPUT_DIR, f"nuscenes_{VERSION}_caption_v2_{split_name}.json")
+        process_split(nusc, split_name, scene_names, out_path, CAMERAS, zip_f, PROCESSOR, MODEL, DEVICE)
+
+    if zip_f:
+        zip_f.close()
+
+    print("\n" + "="*60)
+    print("All tasks completed!")
+    print("="*60)
